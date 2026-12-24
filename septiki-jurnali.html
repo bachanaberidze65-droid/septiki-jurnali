@@ -1903,13 +1903,19 @@ function autoPickSerials(){
 }
 
 /* ---- Home: all numbers at a glance ---- */
+function showSerialInfo(id){
+  const u = state.units.find(x=>x.id===id);
+  if(!u) return;
+  const d = u.dispatchedAt ? new Date(u.dispatchedAt).toLocaleDateString('ka-GE') : '';
+  toast('№' + u.serial + ' — ' + (u.client || '') + (d ? ' · ' + d : ''));
+}
 let serialStatsExpanded = false;
 function toggleSerialStats(){ serialStatsExpanded = !serialStatsExpanded; renderSerialStats(); }
 function renderSerialStats(){
   const wrap = document.getElementById('serialStatsWrap');
   if(!wrap) return;
   const allowed = ['admin','director','production','dispatch'].includes(currentRole);
-  const hasAny = state.units.some(u=>u.status==='available' || u.status==='skipped' || u.producedEntryId);
+  const hasAny = state.units.length > 0;
   wrap.style.display = (allowed && hasAny) ? '' : 'none';
   if(!allowed || !hasAny) return;
   const q = (document.getElementById('serialStatsSearch').value || '').trim().toLowerCase();
@@ -1928,7 +1934,7 @@ function renderSerialStats(){
       chipsHtml += `<div style="font-size:12.5px; font-weight:700; margin:8px 0 2px;">${escapeHtml(p.name)}</div>` +
         list.map(u=>{
           const cls = u.status==='available' ? '' : (u.status==='skipped' ? ' skip' : ' out');
-          const tip = u.client ? ` title="${escapeHtml(u.client)}"` : '';
+          const tip = u.client ? ` title="${escapeHtml(u.client)}" style="cursor:pointer;" onclick="showSerialInfo('${u.id}')"` : '';
           return `<span class="sn-chip${cls}"${tip}>${escapeHtml(String(u.serial))}</span>`;
         }).join('');
     }
