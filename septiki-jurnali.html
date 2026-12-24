@@ -271,6 +271,13 @@
   }
   #toast.show{opacity:1; transform:translateX(-50%) translateY(0);}
 
+  /* serial chips */
+  .sn-chip{display:inline-block; padding:4px 8px; margin:3px; border-radius:8px; font-size:12px; border:1px solid var(--border); color:var(--text-1); background:transparent; cursor:default; font-family:var(--sans);}
+  .sn-chip.out{background:rgba(46,160,110,.18); border-color:var(--ok); color:var(--ok); font-weight:700;}
+  .sn-chip.skip{opacity:.4; text-decoration:line-through;}
+  button.sn-chip{cursor:pointer;}
+  button.sn-chip.sel{background:var(--accent); border-color:var(--accent); color:#fff; font-weight:700;}
+
   /* modal */
   .modal-backdrop{
     position:fixed; inset:0; background:rgba(4,8,16,0.6);
@@ -519,6 +526,16 @@
       <div class="section-title" id="groupStatsTitle" style="display:none;"><h2>წარმოება ჯგუფების მიხედვით</h2></div>
       <div class="card" id="groupStatsCard" style="display:none;"><div id="groupStatsList"></div></div>
 
+      <div id="serialStatsWrap" style="display:none;">
+        <div class="section-title"><h2>სეპტიკების ნომრები</h2><span class="hint">მწვანე = გაცემულია</span></div>
+        <div class="card">
+          <input type="text" id="serialStatsSearch" placeholder="🔍 ძებნა ნომრით..." oninput="renderSerialStats()" style="margin-bottom:10px;">
+          <div id="serialStatsSummary"></div>
+          <button class="btn ghost" id="serialStatsToggle" style="margin-top:8px;" onclick="toggleSerialStats()">ნომრების ჩვენება ▾</button>
+          <div id="serialStatsChips" style="display:none; margin-top:10px;"></div>
+        </div>
+      </div>
+
       <div class="section-title" id="burialStatsTitle" style="display:none;"><h2>დასრულებული სამუშაოს სტატისტიკა კომპანიების მიხედვით</h2></div>
       <div class="card" id="burialStatsSearchCard" style="display:none; margin-bottom:10px;">
         <input type="text" id="burialStatsSearch" placeholder="🔍 ძებნა ნომრით ან კომპანიით..." oninput="renderHome()" style="margin-bottom:10px;">
@@ -669,6 +686,17 @@
           </div>
         </div>
 
+        <div id="productionSerialField" style="display:none;">
+          <div class="field">
+            <label>სეპტიკების ნომრები — ავტომატურად ინიჭება</label>
+            <div class="row" style="display:flex; gap:8px;">
+              <input type="text" id="fStartSerial" inputmode="numeric" placeholder="პირველი ნომერი (ცარიელი = ავტომატური)" oninput="serialUiRefresh()" style="flex:1;">
+              <input type="text" id="fSkipSerials" placeholder="გამოტოვება: მაგ. 125, 126" oninput="serialUiRefresh()" style="flex:1;">
+            </div>
+            <div id="serialPlanPreview" style="font-size:12.5px; color:var(--text-2); margin-top:6px;"></div>
+          </div>
+        </div>
+
         <div id="dispatchFields">
           <div class="field">
             <label>მიმღები / კლიენტი</label>
@@ -684,8 +712,9 @@
         <div id="dispatchSerialField" style="display:none;">
           <div class="field">
             <label>სეპტიკ(ებ)ის ნომრები (მძიმით გამოყოფილი)</label>
-            <input type="text" id="fSerials" placeholder="მაგ. 12, 13, 14">
+            <input type="text" id="fSerials" placeholder="მაგ. 12, 13, 14" oninput="renderSerialPicker()">
           </div>
+          <div id="serialPicker" style="margin-bottom:10px;"></div>
         </div>
 
         <div class="field">
@@ -1671,27 +1700,244 @@ function registerDriver(name){
    Lifecycle: dispatched → departed (security) → installed
    (client confirms burial using that same number).
    ========================================================= */
+const serialCmp = (a,b)=>String(a.serial).localeCompare(String(b.serial), undefined, {numeric:true});
+function serialNum(s){ const t=String(s).trim(); return /^\d+$/.test(t) ? parseInt(t,10) : null; }
+function fmtSerial(n){ return String(n).padStart(4,'0'); }
+function parseSerialsText(t){
+  const out = [];
+  (t||'').split(/[,;\s]+/).map(s=>s.trim()).filter(Boolean).forEach(s=>{ if(!out.includes(s)) out.push(s); });
+  return out;
+}
+function findUnitBySerial(s){
+  const t = String(s).trim(); const n = serialNum(t);
+  return state.units.find(u=> String(u.serial)===t || (n!==null && serialNum(u.serial)===n));
+}
+function availableUnits(productId){
+  return state.units.filter(u=>u.status==='available' && (!productId || u.productId===productId)).sort(serialCmp);
+}
+// "0121, 0122, 0123, 0126" -> "0121–0123, 0126"
+function compactSerials(list){
+  const nums = [], other = [];
+  list.forEach(s=>{ const n = serialNum(s); if(n===null) other.push(s); else nums.push({n, s}); });
+  nums.sort((a,b)=>a.n-b.n);
+  const parts = [];
+  let k = 0;
+  while(k < nums.length){
+    let m = k;
+    while(m+1 < nums.length && nums[m+1].n === nums[m].n + 1) m++;
+    parts.push(m>k ? nums[k].s + '–' + nums[m].s : nums[k].s);
+    k = m+1;
+  }
+  return parts.concat(other).join(', ');
+}
+
+// Returns an error text if any of these serials cannot be dispatched.
+function validateDispatchSerials(serials, ignoreEntryId){
+  for(const s of serials){
+    const u = findUnitBySerial(s);
+    if(!u) continue; // legacy: number never recorded in production
+    if(u.status === 'available') continue;
+    if(ignoreEntryId && u.dispatchEntryId === ignoreEntryId) continue;
+    if(u.status === 'skipped') return '№' + u.serial + ' გამოტოვებულია წარმოებაში';
+    return '№' + u.serial + ' უკვე გაცემულია' + (u.client ? ' (' + u.client + ')' : '');
+  }
+  return '';
+}
+
 function createUnitsFromManualSerials(entry, serialsText){
-  const serials = (serialsText || '')
-    .split(',')
-    .map(s=>s.trim())
-    .filter(Boolean);
+  const serials = parseSerialsText(serialsText);
   const created = [];
   serials.forEach(serial=>{
-    const unit = {
-      id: 'u_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
-      serial,
-      productId: entry.productId,
-      status: 'dispatched',
-      client: entry.client,
-      dispatchEntryId: entry.id,
-      dispatchedAt: Date.now()
-    };
-    state.units.push(unit);
+    let unit = findUnitBySerial(serial);
+    if(unit){
+      unit.status = 'dispatched';
+      unit.client = entry.client;
+      unit.dispatchEntryId = entry.id;
+      unit.dispatchedAt = Date.now();
+      delete unit.departedAt; delete unit.installedAt;
+    } else {
+      unit = {
+        id: 'u_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
+        serial,
+        productId: entry.productId,
+        status: 'dispatched',
+        client: entry.client,
+        dispatchEntryId: entry.id,
+        dispatchedAt: Date.now()
+      };
+      state.units.push(unit);
+    }
     queueOp('units', {type:'upsert', item: unit});
     created.push(unit);
   });
   return created;
+}
+
+// A dispatch is being deleted / re-edited: numbers that came from production go
+// back to "available"; numbers typed by hand (never produced) are removed.
+function releaseDispatchUnits(entryId){
+  state.units.filter(u=>u.dispatchEntryId===entryId).forEach(u=>{
+    if(u.producedEntryId){
+      u.status = 'available';
+      delete u.client; delete u.dispatchEntryId; delete u.dispatchedAt; delete u.departedAt; delete u.installedAt;
+      queueOp('units', {type:'upsert', item: u});
+    } else {
+      queueOp('units', {type:'remove', id: u.id});
+      state.units = state.units.filter(x=>x.id!==u.id);
+    }
+  });
+}
+
+// Production: work out which numbers a new batch will receive.
+function planProducedSerials(qty, startText, skipText){
+  const maxN = state.units.reduce((m,u)=>{ const n=serialNum(u.serial); return (n!==null && n>m) ? n : m; }, 0);
+  const st = (startText||'').trim();
+  let cur = st ? parseInt(st,10) : maxN + 1;
+  if(!(cur > 0)) return {error:'პირველი ნომერი არასწორია'};
+  if(qty > 500) return {error:'ერთ ჩანაწერში მაქსიმუმ 500 ცალი'};
+  const skip = new Set(parseSerialsText(skipText).map(s=>parseInt(s,10)).filter(n=>n>0));
+  const list = [];
+  let made = 0, guard = 0;
+  while(made < qty && guard++ < 5000){
+    if(skip.has(cur)){
+      if(!findUnitBySerial(fmtSerial(cur))) list.push({n:cur, skipped:true});
+    } else {
+      if(findUnitBySerial(fmtSerial(cur))) return {error:'ნომერი ' + fmtSerial(cur) + ' უკვე არსებობს'};
+      list.push({n:cur}); made++;
+    }
+    cur++;
+  }
+  return {list};
+}
+
+function createProducedUnits(entry, plan){
+  plan.list.forEach(it=>{
+    const unit = {
+      id: 'u_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
+      serial: fmtSerial(it.n),
+      productId: entry.productId,
+      status: it.skipped ? 'skipped' : 'available',
+      producedEntryId: entry.id,
+      producedAt: Date.now()
+    };
+    state.units.push(unit);
+    queueOp('units', {type:'upsert', item: unit});
+  });
+}
+
+// production entry deleted: its unused numbers disappear; numbers already
+// shipped stay (they keep their history) but lose the link to the entry.
+function removeProducedUnits(entryId){
+  state.units.filter(u=>u.producedEntryId===entryId).forEach(u=>{
+    if(u.status==='available' || u.status==='skipped'){
+      queueOp('units', {type:'remove', id:u.id});
+      state.units = state.units.filter(x=>x.id!==u.id);
+    } else {
+      u.producedEntryId = null;
+      queueOp('units', {type:'upsert', item:u});
+    }
+  });
+}
+
+function producedSerialsForEntry(entryId){
+  return state.units.filter(u=>u.producedEntryId===entryId && u.status!=='skipped').sort(serialCmp).map(u=>u.serial);
+}
+
+/* ---- production / dispatch form helpers ---- */
+function serialUiRefresh(){
+  const pv = document.getElementById('serialPlanPreview');
+  if(pv && entryMode === 'production'){
+    const qty = parseInt(document.getElementById('fQty').value) || 0;
+    const plan = planProducedSerials(qty, document.getElementById('fStartSerial').value, document.getElementById('fSkipSerials').value);
+    if(plan.error){ pv.style.color='var(--danger)'; pv.textContent = plan.error; }
+    else if(qty>0){
+      pv.style.color='var(--text-2)';
+      const ok = plan.list.filter(x=>!x.skipped).map(x=>fmtSerial(x.n));
+      const sk = plan.list.filter(x=>x.skipped).map(x=>fmtSerial(x.n));
+      pv.textContent = 'მიენიჭება: ' + compactSerials(ok) + (sk.length ? ' · გამოტოვებული: ' + sk.join(', ') : '');
+    } else pv.textContent = '';
+  }
+  renderSerialPicker();
+}
+
+function renderSerialPicker(){
+  const wrap = document.getElementById('serialPicker');
+  if(!wrap) return;
+  if(entryMode !== 'dispatch'){ wrap.innerHTML=''; return; }
+  const productId = document.getElementById('fProduct').value;
+  const qty = parseInt(document.getElementById('fQty').value) || 0;
+  const avail = availableUnits(productId);
+  if(!avail.length){
+    wrap.innerHTML = '<div style="font-size:12.5px; color:var(--text-2);">წარმოებაში ჩაწერილი თავისუფალი ნომრები ამ პროდუქციაზე არ არის — ნომრები ხელით ჩაწერეთ.</div>';
+    return;
+  }
+  const chosen = parseSerialsText(document.getElementById('fSerials').value);
+  const chosenKeys = new Set(chosen.map(s=>{ const n=serialNum(s); return n!==null ? 'n'+n : s; }));
+  const shown = avail.slice(0, 120);
+  wrap.innerHTML = `
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px;">
+      <span style="font-size:12.5px; color:var(--text-2);">თავისუფალი ნომრები: ${avail.length}</span>
+      <button type="button" class="btn ghost btn-pill" onclick="autoPickSerials()">პირველი ${qty||''} ავტომატურად</button>
+    </div>
+    <div>${shown.map(u=>{
+      const n = serialNum(u.serial); const key = n!==null ? 'n'+n : u.serial;
+      return `<button type="button" class="sn-chip${chosenKeys.has(key)?' sel':''}" onclick="toggleSerialChoice('${u.serial}')">${u.serial}</button>`;
+    }).join('')}${avail.length>shown.length ? '<span style="font-size:12px; color:var(--text-2);"> ... +' + (avail.length-shown.length) + '</span>' : ''}</div>`;
+}
+
+function toggleSerialChoice(serial){
+  const el = document.getElementById('fSerials');
+  const list = parseSerialsText(el.value);
+  const n = serialNum(serial);
+  const idx = list.findIndex(s=> s===serial || (n!==null && serialNum(s)===n));
+  if(idx >= 0) list.splice(idx,1); else list.push(serial);
+  el.value = list.join(', ');
+  renderSerialPicker();
+}
+
+function autoPickSerials(){
+  const productId = document.getElementById('fProduct').value;
+  const qty = parseInt(document.getElementById('fQty').value) || 0;
+  document.getElementById('fSerials').value = availableUnits(productId).slice(0, qty).map(u=>u.serial).join(', ');
+  renderSerialPicker();
+}
+
+/* ---- Home: all numbers at a glance ---- */
+let serialStatsExpanded = false;
+function toggleSerialStats(){ serialStatsExpanded = !serialStatsExpanded; renderSerialStats(); }
+function renderSerialStats(){
+  const wrap = document.getElementById('serialStatsWrap');
+  if(!wrap) return;
+  const allowed = ['admin','director','production','dispatch'].includes(currentRole);
+  const hasAny = state.units.some(u=>u.status==='available' || u.status==='skipped' || u.producedEntryId);
+  wrap.style.display = (allowed && hasAny) ? '' : 'none';
+  if(!allowed || !hasAny) return;
+  const q = (document.getElementById('serialStatsSearch').value || '').trim().toLowerCase();
+  const expanded = serialStatsExpanded || !!q;
+  let sumHtml = '';
+  let chipsHtml = '';
+  state.products.forEach(p=>{
+    const units = state.units.filter(u=>u.productId===p.id);
+    if(!units.length) return;
+    const avail = units.filter(u=>u.status==='available').length;
+    const out = units.filter(u=>u.status!=='available' && u.status!=='skipped').length;
+    sumHtml += `<div style="display:flex; justify-content:space-between; padding:6px 0; font-size:13.5px;"><b>${escapeHtml(p.name)}</b><span>საწყობში <b>${avail}</b> · <span style="color:var(--ok);">გაცემული <b>${out}</b></span></span></div>`;
+    let list = units.slice().sort(serialCmp);
+    if(q) list = list.filter(u=>String(u.serial).toLowerCase().includes(q));
+    if(list.length){
+      chipsHtml += `<div style="font-size:12.5px; font-weight:700; margin:8px 0 2px;">${escapeHtml(p.name)}</div>` +
+        list.map(u=>{
+          const cls = u.status==='available' ? '' : (u.status==='skipped' ? ' skip' : ' out');
+          const tip = u.client ? ` title="${escapeHtml(u.client)}"` : '';
+          return `<span class="sn-chip${cls}"${tip}>${escapeHtml(String(u.serial))}</span>`;
+        }).join('');
+    }
+  });
+  document.getElementById('serialStatsSummary').innerHTML = sumHtml;
+  const chipsEl = document.getElementById('serialStatsChips');
+  chipsEl.style.display = expanded ? '' : 'none';
+  chipsEl.innerHTML = chipsHtml || '<div style="color:var(--text-2); font-size:13px;">ვერ მოიძებნა</div>';
+  document.getElementById('serialStatsToggle').textContent = serialStatsExpanded ? 'ნომრების დაკეცვა ▴' : 'ნომრების ჩვენება ▾';
 }
 
 function markUnitsDeparted(dispatchEntryId){
@@ -1750,6 +1996,7 @@ function renderHome(){
     renderCompletedWork();
     return;
   }
+  renderSerialStats();
   const grid = document.getElementById('balanceGrid');
   grid.innerHTML = '';
   state.products.forEach(p=>{
@@ -2048,13 +2295,13 @@ function renderHome(){
 function formatSerialRange(serials){
   if(!serials || serials.length === 0) return '';
   if(serials.length === 1) return '№' + serials[0];
-  return '№' + serials.join(', ');
+  return '№' + compactSerials(serials);
 }
 
 function entryRowHtml(e){
   const p = state.products.find(x=>x.id===e.productId);
   const pname = p ? p.name : 'უცნობი პროდუქცია';
-  const serials = unitSerialsForEntry(e.id);
+  const serials = (e.type==='production') ? producedSerialsForEntry(e.id) : unitSerialsForEntry(e.id);
   const serialText = formatSerialRange(serials);
   let sub;
   if(e.type === 'dispatch'){
@@ -2471,6 +2718,11 @@ function fulfillOrder(orderId){
   if(order.qty > bal){
     if(!confirm(`ნაშთი მხოლოდ ${bal} ცალია. მაინც გავცეთ ${order.qty} ცალი?`)) return;
   }
+  const suggested = availableUnits(order.productId).slice(0, order.qty).map(u=>u.serial).join(', ');
+  const serialsText = prompt(`შეიყვანეთ ${order.qty} ცალი სეპტიკის ნომრები (მძიმით გამოყოფილი):`, suggested);
+  if(serialsText === null) return;
+  const oserr = validateDispatchSerials(parseSerialsText(serialsText), null);
+  if(oserr){ toast('⚠️ ' + oserr); return; }
   const entry = {
     id: 'e_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
     type: 'dispatch',
@@ -2488,8 +2740,7 @@ function fulfillOrder(orderId){
   };
   state.entries.push(entry);
   queueOp('entries', {type:'upsert', item: entry});
-  const serialsText = prompt(`შეიყვანეთ ${order.qty} ცალი სეპტიკის ნომრები (მძიმით გამოყოფილი):`) || '';
-  createUnitsFromManualSerials(entry, serialsText);
+  createUnitsFromManualSerials(entry, serialsText || '');
   order.status = 'fulfilled';
   order.fulfilledEntryId = entry.id;
   order.fulfilledAt = Date.now();
@@ -2546,6 +2797,8 @@ function setEntryMode(mode){
   if(orderBtn) orderBtn.style.opacity = mode==='order' ? '1':'.55';
   document.getElementById('dispatchFields').style.display = (mode==='dispatch' || mode==='order') ? 'block':'none';
   document.getElementById('dispatchSerialField').style.display = (mode==='dispatch') ? 'block':'none';
+  document.getElementById('productionSerialField').style.display = (mode==='production') ? 'block':'none';
+  serialUiRefresh();
   document.getElementById('productionFields').style.display = (mode==='production' || mode==='defect') ? 'block':'none';
   document.getElementById('defectFields').style.display = mode==='defect' ? 'block':'none';
   const btnClass = mode==='production' ? 'production' : (mode==='defect' ? 'defect' : (mode==='order' ? 'order' : 'primary'));
@@ -2611,10 +2864,19 @@ function saveEntry(){
     if(qty > bal){
       if(!confirm(`ნაშთი მხოლოდ ${bal} ცალია. მაინც გავცეთ ${qty} ცალი?`)) return;
     }
+    const chosenSerials = parseSerialsText(document.getElementById('fSerials').value);
+    const serr = validateDispatchSerials(chosenSerials, null);
+    if(serr){ toast('⚠️ ' + serr); return; }
+    if(chosenSerials.length !== qty && (chosenSerials.length > 0 || availableUnits(productId).length > 0)){
+      if(!confirm(`ნომრები: ${chosenSerials.length}, რაოდენობა: ${qty}. მაინც გავაგრძელოთ?`)) return;
+    }
   } else {
     const gEl = document.getElementById('fGroup');
     entry.groupId = gEl ? gEl.value : '';
     if(entryMode === 'production'){
+      const plan = planProducedSerials(qty, document.getElementById('fStartSerial').value, document.getElementById('fSkipSerials').value);
+      if(plan.error){ toast('⚠️ ' + plan.error); return; }
+      entry._plan = plan;
       const prate = payrollRate(productId);
       if(prate > 0 && payrollActiveEmployees().length > 0){
         if(wkSel.length === 0){ toast('მონიშნეთ ვინ მუშაობდა'); return; }
@@ -2628,8 +2890,10 @@ function saveEntry(){
     }
   }
 
+  const producePlan = entry._plan; delete entry._plan;
   state.entries.push(entry);
   queueOp('entries', {type:'upsert', item: entry});
+  if(producePlan) createProducedUnits(entry, producePlan);
   if(entry.workerIds){ try{ localStorage.setItem(PR_LAST_WORKERS_KEY, JSON.stringify(entry.workerIds)); }catch(_){} }
   if(entryMode === 'production' || entryMode === 'defect'){
     const product = state.products.find(p=>p.id===productId);
@@ -2658,6 +2922,10 @@ function saveEntry(){
 
   document.getElementById('fQty').value = 1;
   document.getElementById('fNote').value = '';
+  if(entryMode==='production'){
+    document.getElementById('fStartSerial').value = '';
+    document.getElementById('fSkipSerials').value = '';
+  }
   if(entryMode==='dispatch'){
     document.getElementById('fClient').value = '';
     document.getElementById('fDriver').value = '';
@@ -2799,10 +3067,10 @@ function doDelete(id){
   if(delEntry && delEntry.type === 'production' && isMonthClosed(delEntry.date)){ toast('ეს თვე დახურულია — ჯერ გახსენით ხელფასების გვერდზე'); return; }
   if(!confirm('წავშალოთ ეს ჩანაწერი?')) return;
   queueOp('entries', {type:'remove', id});
-  state.units.filter(u=>u.dispatchEntryId===id).forEach(u=>queueOp('units', {type:'remove', id: u.id}));
+  releaseDispatchUnits(id);
+  removeProducedUnits(id);
   state.entries = state.entries.filter(e=>e.id!==id);
   state.materialLedger = state.materialLedger.filter(m=>m.ref!==id);
-  state.units = state.units.filter(u=>u.dispatchEntryId!==id);
   saveState();
   toast('ჩანაწერი წაშლილია');
   renderHome();
@@ -2897,9 +3165,11 @@ function saveEditEntry(){
     e.driver = document.getElementById('eDriver').value.trim();
     registerDriver(e.driver);
     if(!e.client){ toast('აირჩიეთ მიმღები/კლიენტი'); return; }
-    state.units.filter(u=>u.dispatchEntryId===e.id).forEach(u=>queueOp('units', {type:'remove', id: u.id}));
-    state.units = state.units.filter(u=>u.dispatchEntryId!==e.id);
-    createUnitsFromManualSerials(e, document.getElementById('eSerials').value);
+    const eSerialsList = parseSerialsText(document.getElementById('eSerials').value);
+    const eerr = validateDispatchSerials(eSerialsList, e.id);
+    if(eerr){ toast('⚠️ ' + eerr); return; }
+    releaseDispatchUnits(e.id);
+    createUnitsFromManualSerials(e, eSerialsList.join(', '));
   }
 
   queueOp('entries', {type:'upsert', item: e});
@@ -4083,6 +4353,7 @@ function wkAll(kind){
   wkRefresh(kind);
 }
 function wkRefresh(kind){
+  if(kind === 'f' && typeof serialUiRefresh === 'function') serialUiRefresh();
   const isF = kind === 'f';
   const block = document.getElementById(isF ? 'workersBlock' : 'eWkBlock');
   if(!block) return;
