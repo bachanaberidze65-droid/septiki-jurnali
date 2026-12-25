@@ -532,6 +532,7 @@
         <div class="card">
           <input type="text" id="serialStatsSearch" placeholder="🔍 ძებნა ნომრით..." oninput="renderSerialStats()" style="margin-bottom:10px;">
           <div id="serialStatsSummary"></div>
+          <div id="serialAdminTools"></div>
           <button class="btn ghost" id="serialStatsToggle" style="margin-top:8px;" onclick="toggleSerialStats()">ნომრების ჩვენება ▾</button>
           <div id="serialStatsChips" style="display:none; margin-top:10px;"></div>
         </div>
@@ -1973,6 +1974,22 @@ function importLegacySerials(){
   saveState(); renderHome();
   toast('✓ გაცემული: ' + added + ' · საწყობში: ' + gaps);
 }
+function reassignSerialsProduct(){
+  if(currentRole !== 'admin') return;
+  const pid = document.getElementById('reassignProduct').value;
+  const list = parseSerialsText(document.getElementById('reassignSerials').value);
+  if(!list.length){ toast('ჩაწერეთ ნომრები'); return; }
+  const bad = [];
+  const units = [];
+  list.forEach(s=>{
+    const u = findUnitBySerial(s);
+    if(!u || u.status !== 'available') bad.push(s); else units.push(u);
+  });
+  if(bad.length){ toast('⚠️ ეს ნომრები საწყობში არ არის: ' + bad.join(', ')); return; }
+  units.forEach(u=>{ u.productId = pid; queueOp('units', {type:'upsert', item:u}); });
+  saveState(); renderHome(); toast('✓ შეიცვალა: ' + units.length);
+  document.getElementById('reassignSerials').value = '';
+}
 let serialStatsExpanded = false;
 function toggleSerialStats(){ serialStatsExpanded = !serialStatsExpanded; renderSerialStats(); }
 function renderSerialStats(){
@@ -2010,6 +2027,18 @@ function renderSerialStats(){
   sumHtml += `<div style="font-size:12px; color:var(--text-2); margin-top:6px;">გაცემის ჩანაწერებით: ${dispQty} ცალი · ნომერი ჩაწერილია: ${lnk}</div>`;
   const legMiss = (currentRole==='admin') ? legacyMissingCount() : 0;
   if(legMiss) sumHtml += `<button class="btn primary" style="margin-top:8px;" onclick="importLegacySerials()">📥 ძველი ნომრების შევსება (${legMiss})</button>`;
+  const toolsEl = document.getElementById('serialAdminTools');
+  if(toolsEl){
+    if(currentRole !== 'admin') toolsEl.innerHTML = '';
+    else if(!document.getElementById('reassignSerials')){
+      toolsEl.innerHTML = `<div style="margin-top:10px; font-size:12.5px; color:var(--text-2);">საწყობის ნომრის პროდუქციის შეცვლა:</div>
+    <div style="display:flex; gap:6px; margin-top:4px;">
+      <select id="reassignProduct" style="flex:0 0 auto;">${state.products.map(p=>`<option value="${p.id}">${escapeHtml(p.name)}</option>`).join('')}</select>
+      <input type="text" id="reassignSerials" placeholder="ნომრები: მაგ. 1200, 1305" style="flex:1; min-width:0;">
+      <button class="btn ghost btn-pill" onclick="reassignSerialsProduct()">შეცვლა</button>
+    </div>`;
+    }
+  }
   if(totalOrph && currentRole==='admin') sumHtml += `<button class="btn danger" style="margin-top:8px;" onclick="cleanOrphanUnits()">🧹 უჩანაწერო ნომრების წაშლა (${totalOrph})</button>`;
   document.getElementById('serialStatsSummary').innerHTML = sumHtml;
   const chipsEl = document.getElementById('serialStatsChips');
