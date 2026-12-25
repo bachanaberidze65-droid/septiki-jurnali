@@ -985,6 +985,22 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="prCloseModal">
+  <div class="modal">
+    <button class="modal-close" onclick="closeModal('prCloseModal')">×</button>
+    <h3>თვის დახურვა</h3>
+    <div id="prCloseInfo" style="font-size:12.5px; color:var(--text-2); margin-bottom:10px;"></div>
+    <div class="field">
+      <label>დახურვის თარიღი (ამ დღის ჩათვლით)</label>
+      <input type="date" id="prCloseDate">
+    </div>
+    <div class="btn-row">
+      <button class="btn ghost" id="prCloseFull" type="button">თვის ბოლომდე</button>
+      <button class="btn primary" onclick="confirmCloseMonth()">დახურვა</button>
+    </div>
+  </div>
+</div>
+
 <!-- Edit entry modal (admin only) -->
 <div class="modal-backdrop" id="editModal">
   <div class="modal">
@@ -4363,7 +4379,29 @@ function savePayroll(){
 }
 function payrollRate(productId){ return Number(P().rates[productId]) || 0; }
 function payrollActiveEmployees(){ return P().employees.filter(e=>e.active !== false); }
-function isMonthClosed(dateStr){ return !!(dateStr && P().closed[String(dateStr).slice(0,7)]); }
+function prMonthEnd(mk){ const q = mk.split('-'); return mk + '-' + prPad(new Date(Number(q[0]), Number(q[1]), 0).getDate()); }
+function prShiftMk(mk, delta){ const q = mk.split('-'); const d = new Date(Number(q[0]), Number(q[1]) - 1 + delta, 1); return d.getFullYear() + '-' + prPad(d.getMonth() + 1); }
+function prNextDay(ds){ const q = ds.split('-'); const d = new Date(Number(q[0]), Number(q[1]) - 1, Number(q[2]) + 1); return d.getFullYear() + '-' + prPad(d.getMonth() + 1) + '-' + prPad(d.getDate()); }
+function prDmy(ds){ return ds.slice(8,10) + '.' + ds.slice(5,7) + '.' + ds.slice(0,4); }
+// A payroll period normally is the calendar month. If the previous month was
+// closed early (e.g. on the 27th), this period starts the day after that;
+// if this month itself was closed early, it ends on the day it was closed.
+function prPeriod(mk){
+  const p = P();
+  const snap = p.closed[mk];
+  const end = (snap && snap.endDate) ? snap.endDate : prMonthEnd(mk);
+  let start = mk + '-01';
+  const prev = prShiftMk(mk, -1);
+  const ps = p.closed[prev];
+  if(ps && ps.endDate && ps.endDate < prMonthEnd(prev)) start = prNextDay(ps.endDate);
+  return {start, end};
+}
+function isMonthClosed(dateStr){
+  if(!dateStr) return false;
+  const ds = String(dateStr).slice(0,10);
+  const closed = P().closed;
+  return Object.keys(closed).some(mk=>{ const per = prPeriod(mk); return ds >= per.start && ds <= per.end; });
+}
 function prFmt(n){
   n = Number(n) || 0;
   const r = Math.round(n*100)/100;
@@ -4376,7 +4414,7 @@ function prShort(name){
 function prPad(n){ return (n < 10 ? '0' : '') + n; }
 
 /* ---------- core calculation ---------- */
-function computeMonthPayroll(mk){
+function computeMonthPayroll(mk, endOverride){
   const p = P();
   const snap = p.closed[mk] || null;
   const defs = snap ? (snap.employees || []) : p.employees;
@@ -4385,8 +4423,10 @@ function computeMonthPayroll(mk){
   const dayMap = {};
   const unassigned = [];
 
+  const per = prPeriod(mk);
+  if(endOverride) per.end = endOverride;
   state.entries.forEach(e=>{
-    if(e.legacy || e.type !== 'production' || !e.date || String(e.date).slice(0,7) !== mk) return;
+    if(e.legacy || e.type !== 'production' || !e.date || String(e.date) < per.start || String(e.date) > per.end) return;
     const rate = (e.rate !== undefined && e.rate !== null) ? Number(e.rate) : payrollRate(e.productId);
     if(!(rate > 0)) return;
     const ids = Array.isArray(e.workerIds) ? e.workerIds : [];
@@ -4414,11 +4454,8 @@ function computeMonthPayroll(mk){
       return {id:d.id, name:d.name, position:d.position, salary, bonus, earned:er, net, gross, tax: gross - net};
     });
 
-  const parts = mk.split('-');
-  const dim = new Date(Number(parts[0]), Number(parts[1]), 0).getDate();
   const days = [];
-  for(let i = 1; i <= dim; i++){
-    const ds = mk + '-' + prPad(i);
+  for(let ds = per.start, guard = 0; ds <= per.end && guard < 70; ds = prNextDay(ds), guard++){
     days.push(dayMap[ds] || {date:ds, qty:0, amount:0, shares:{}, rates:[]});
   }
 
@@ -4429,7 +4466,7 @@ function computeMonthPayroll(mk){
     salary: sum('salary'), bonus: sum('bonus'), earned: sum('earned'),
     net: sum('net'), gross: sum('gross'), tax: sum('tax')
   };
-  return {mk, taxRate, closed: !!snap, rows, days, totals, unassigned,
+  return {mk, taxRate, closed: !!snap, period: per, rows, days, totals, unassigned,
           unassignedQty: unassigned.reduce((a,e)=>a + Number(e.qty), 0)};
 }
 
@@ -4521,9 +4558,11 @@ function renderPayroll(){
   const y = Number(mp[0]), m = Number(mp[1]);
   document.getElementById('prMonthLabel').textContent = PR_MONTHS_NOM[m-1] + ' ' + y;
   const d = computeMonthPayroll(payrollMonth);
-  document.getElementById('prClosedBadge').innerHTML = d.closed
+  const partial = d.period.start !== payrollMonth + '-01' || d.period.end !== prMonthEnd(payrollMonth);
+  document.getElementById('prClosedBadge').innerHTML = (d.closed
     ? '<span class="badge on">🔒 დახურულია</span>'
-    : '<span class="badge" style="background:rgba(139,160,187,.15); color:var(--text-2);">ღიაა</span>';
+    : '<span class="badge" style="background:rgba(139,160,187,.15); color:var(--text-2);">ღიაა</span>')
+    + (partial ? `<div style="font-size:12.5px; color:var(--text-2); margin-top:4px;">პერიოდი: ${prDmy(d.period.start)} – ${prDmy(d.period.end)}</div>` : '');
 
   if(d.rows.length === 0){
     body.innerHTML = `<div class="card"><div class="empty"><div class="big">💰</div>თანამშრომლები ჯერ არ არის დამატებული.<br>ადმინმა დაამატოს: პარამეტრები → ხელფასები.</div></div>`;
@@ -4669,65 +4708,250 @@ function togglePayrollMonthClosed(){
   const p = P();
   const mk = payrollMonth;
   if(p.closed[mk]){
+    const nk = prShiftMk(mk, 1);
+    const sn = p.closed[mk];
+    if(p.closed[nk] && sn.endDate && sn.endDate < prMonthEnd(mk)){
+      toast('ჯერ გახსენით შემდეგი თვე — მისი პერიოდი ამ თვეზეა დამოკიდებული'); return;
+    }
     if(!confirm('გავხსნათ ეს თვე? შემდეგ ჩანაწერების შეცვლა და ფასების ცვლილება ისევ აისახება ამ თვეზე.')) return;
     delete p.closed[mk];
-  } else {
-    if(!confirm('დავხუროთ ეს თვე? ხელფასები და პრემიები ამ თვისთვის დაფიქსირდება, წარმოების ჩანაწერებს კი ამ თვეში ვეღარავინ შეცვლის.')) return;
-    const d = computeMonthPayroll(mk);
-    p.closed[mk] = {
-      closedAt: Date.now(),
-      taxRate: p.taxRate,
-      employees: d.rows.map(r=>({id:r.id, name:r.name, position:r.position, salary:r.salary, bonus:r.bonus, active:true}))
-    };
-  }
-  savePayroll();
-  renderPayroll();
-  toast(p.closed[mk] ? '🔒 თვე დახურულია' : '🔓 თვე გახსნილია');
-}
-
-function exportPayrollExcel(){
-  if(typeof XLSX === 'undefined'){
-    toast('Excel-ის მოდული ვერ ჩაიტვირთა — შეამოწმეთ ინტერნეტი');
+    savePayroll(); renderPayroll(); toast('🔓 თვე გახსნილია');
     return;
   }
+  const per = prPeriod(mk);
+  const inp = document.getElementById('prCloseDate');
+  inp.min = per.start; inp.max = prMonthEnd(mk);
+  const t = todayStr();
+  inp.value = (t >= per.start && t <= prMonthEnd(mk)) ? t : prMonthEnd(mk);
+  document.getElementById('prCloseInfo').textContent = 'პერიოდი: ' + prDmy(per.start) + ' – ' + prDmy(prMonthEnd(mk)) + '. არჩეული თარიღის შემდეგ ჩანაწერები შემდეგი პერიოდის ხელფასში გადავა.';
+  document.getElementById('prCloseFull').onclick = ()=>{ inp.value = prMonthEnd(mk); };
+  openModal('prCloseModal');
+}
+
+function confirmCloseMonth(){
+  if(currentRole !== 'admin') return;
+  const p = P();
+  const mk = payrollMonth;
+  const per = prPeriod(mk);
+  const endDate = document.getElementById('prCloseDate').value;
+  if(!endDate || endDate < per.start || endDate > prMonthEnd(mk)){ toast('აირჩიეთ თარიღი ამ პერიოდის ფარგლებში'); return; }
+  const d = computeMonthPayroll(mk, endDate);
+  p.closed[mk] = {
+    closedAt: Date.now(),
+    endDate,
+    taxRate: p.taxRate,
+    employees: d.rows.map(r=>({id:r.id, name:r.name, position:r.position, salary:r.salary, bonus:r.bonus, active:true}))
+  };
+  closeModal('prCloseModal');
+  savePayroll();
+  renderPayroll();
+  toast('🔒 დახურულია ' + prDmy(endDate) + '-მდე');
+}
+
+function prColL(n){ let s=''; while(n>0){ const m=(n-1)%26; s=String.fromCharCode(65+m)+s; n=Math.floor((n-1)/26); } return s; }
+
+/* Excel in the exact layout the accountant at the central office uses:
+   sheet 1 "ხელფასების ჯამი" (timesheet form) + sheet 2 "ჩაშლილი ხელფასები". */
+async function exportPayrollExcel(){
   const d = computeMonthPayroll(payrollMonth);
   if(d.rows.length === 0){ toast('თანამშრომლები არ არის'); return; }
+  try{ await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js'); }
+  catch(e){ toast('Excel-ის მოდული ვერ ჩაიტვირთა — შეამოწმეთ ინტერნეტი'); return; }
+
   const mp = payrollMonth.split('-');
   const y = Number(mp[0]), m = Number(mp[1]);
   const title = `${y} წლის ${PR_MONTHS_GEN[m-1]} თვის ტაბელი (სეპტიკების დამზადება)`;
   const r2 = n => Math.round((Number(n) || 0) * 100) / 100;
-  const k = 1 / (1 - d.taxRate);
-  const taxPct = prFmt(d.taxRate * 100) + '%';
-
-  const aoa1 = [[title], [],
-    ['№','გვარი, სახელი','თანამდებობა','სარგო (დარიცხ.)','პრემია (დარიცხ.)','ნამუშევარი (დარიცხ.)','დარიცხული ჯამი','საშემოსავლო ' + taxPct,'ხელზე ასაღები']];
-  d.rows.forEach((r,i)=>{
-    aoa1.push([i+1, r.name, r.position === 'boss' ? 'უფროსი' : 'მუშა', r2(r.salary*k), r2(r.bonus*k), r2(r.earned*k), r2(r.gross), r2(r.tax), r2(r.net)]);
+  const keep = 1 - d.taxRate;
+  const keepTxt = String(Math.round(keep * 1e6) / 1e6);
+  const n = d.rows.length;
+  const nD = d.days.length;
+  const S2 = 'ჩაშლილი ხელფასები';
+  const thin = {style:'thin'};
+  const B4 = {top:thin, left:thin, bottom:thin, right:thin};
+  const wb = new ExcelJS.Workbook();
+  const ws1 = wb.addWorksheet('ხელფასების ჯამი', {
+    properties:{defaultColWidth:9},
+    pageSetup:{paperSize:9, orientation:'landscape', fitToPage:true, fitToWidth:1, fitToHeight:0, margins:{left:0.1875,right:0.7,top:0.75,bottom:0.75,header:0.3,footer:0.3}}
   });
-  aoa1.push(['ჯამი','','', r2(d.totals.salary*k), r2(d.totals.bonus*k), r2(d.totals.earned*k), r2(d.totals.gross), r2(d.totals.tax), r2(d.totals.net)]);
-  aoa1.push([]);
-  aoa1.push(['წარმოების უფროსი: ' + (P().signers.boss || '')]);
-  aoa1.push(['ზედამხედველი: ' + (P().signers.supervisor || '')]);
 
-  const aoa2 = [[title + ' — ჩაშლილი გადანაწილება'], [],
-    ['თარიღი','რაოდ.','ერთ. ფასი','ჯამი'].concat(d.rows.map(r=>r.name))];
-  d.days.forEach(day=>{
+  /* ===== sheet 2 is filled first (sheet 1 refers to its cells) ===== */
+  const ws2 = wb.addWorksheet(S2, {pageSetup:{paperSize:1, orientation:'landscape', scale:85, fitToPage:true, fitToWidth:1, fitToHeight:0}});
+  const lastEmpCol = 4 + n;            // employees start in column E (5)
+  const defCol = lastEmpCol + 1;
+  const tplW = [11.14, 12.43, 13.43, 12.86, 12.14, 13.29, 12.29];
+  ws2.getColumn(1).width = 14;
+  [2,3,4].forEach(c=>ws2.getColumn(c).width = 9.14);
+  for(let k = 0; k < n; k++) ws2.getColumn(5 + k).width = tplW[k] || 12.5;
+  ws2.getColumn(defCol).width = 15;
+  const f12 = (bold) => ({name:'Calibri', size:12, bold:!!bold});
+  const center = {horizontal:'center', vertical:'middle'};
+  const centerWrap = {horizontal:'center', vertical:'middle', wrapText:true};
+  const put2 = (r, c, v, o) => {
+    const cell = ws2.getCell(r, c);
+    if(v !== undefined && v !== null && v !== '') cell.value = v;
+    cell.font = f12(o && o.bold);
+    cell.alignment = (o && o.wrap) ? centerWrap : center;
+    if(!(o && o.noBorder)) cell.border = B4;
+    if(o && o.fmt) cell.numFmt = o.fmt;
+    return cell;
+  };
+  ws2.mergeCells(2, 1, 2, lastEmpCol);
+  const t2 = ws2.getCell(2, 1); t2.value = title + ' — ჩაშლილი გადანაწილება'; t2.font = f12(true); t2.alignment = center;
+  ws2.getRow(4).height = 31.5;
+  const heads = ['თარიღი','რაოდ.','ერთ. ფასი','ჯამი'].concat(d.rows.map(r=>r.name), ['წუნდებული']);
+  heads.forEach((h,k)=>put2(4, k+1, h, {bold:true, wrap:true}));
+
+  // defects per day (septic products only), like the manual column in the template
+  const defMap = {};
+  state.entries.forEach(e=>{
+    if(e.type === 'defect' && e.date && e.date >= d.period.start && e.date <= d.period.end && payrollRate(e.productId) > 0){
+      defMap[e.date] = (defMap[e.date] || 0) + Number(e.qty);
+    }
+  });
+  // per-person totals rounded to cents so that they add up exactly to the true total
+  const exactTot = d.rows.map(r=>r.earned);
+  const target = Math.round(exactTot.reduce((a,v)=>a+v,0) * 100);
+  const cents = exactTot.map(v=>Math.floor(v * 100 + 1e-9));
+  let left = target - cents.reduce((a,v)=>a+v,0);
+  exactTot.map((v,i)=>({i, frac: v*100 - Math.floor(v*100 + 1e-9)})).sort((a,c)=>c.frac-a.frac).forEach(o=>{ if(left > 0){ cents[o.i]++; left--; } });
+  const colSums = cents.map(c=>c/100);
+  const colSumsDay = d.rows.map(()=>0);
+  let sumQty = 0, sumAmt = 0, sumDef = 0;
+  d.days.forEach((day, di)=>{
+    const r = 5 + di;
+    put2(r, 1, prDmy(day.date), {bold:true});
     const has = day.qty > 0;
-    aoa2.push([
-      day.date.slice(8,10) + '.' + day.date.slice(5,7) + '.' + day.date.slice(0,4),
-      has ? day.qty : '', has && day.rates.length === 1 ? day.rates[0] : '', has ? r2(day.amount) : ''
-    ].concat(d.rows.map(r=>day.shares[r.id] ? r2(day.shares[r.id]) : '')));
+    put2(r, 2, has ? day.qty : '');
+    put2(r, 3, has && day.rates.length === 1 ? day.rates[0] : '');
+    put2(r, 4, has ? r2(day.amount) : '');
+    d.rows.forEach((row, k)=>{
+      const v = day.shares[row.id] ? r2(day.shares[row.id]) : '';
+      put2(r, 5 + k, v);
+      if(v !== '') colSumsDay[k] += v;
+    });
+    const dv = defMap[day.date] || '';
+    put2(r, defCol, dv);
+    if(has){ sumQty += day.qty; sumAmt += r2(day.amount); }
+    if(dv) sumDef += dv;
   });
-  aoa2.push(['ჯამი', d.totals.qty, '', r2(d.totals.amount)].concat(d.rows.map(r=>r2(r.earned))));
+  const tr2 = 5 + nD;                  // totals row
+  put2(tr2, 1, 'ჯამი', {bold:true});
+  put2(tr2, 2, {formula:`SUM(B5:B${tr2-1})`, result: sumQty});
+  put2(tr2, 3, '');
+  put2(tr2, 4, {formula:`SUM(D5:D${tr2-1})`, result: r2(sumAmt)});
+  d.rows.forEach((row,k)=>{
+    const L = prColL(5 + k);
+    put2(tr2, 5 + k, r2(colSums[k]));
+  });
+  put2(tr2, defCol, {formula:`SUM(${prColL(defCol)}5:${prColL(defCol)}${tr2-1})`, result: sumDef});
 
-  const ws1 = XLSX.utils.aoa_to_sheet(aoa1);
-  ws1['!cols'] = [{wch:5},{wch:22},{wch:13},{wch:15},{wch:15},{wch:18},{wch:16},{wch:16},{wch:15}];
-  const ws2 = XLSX.utils.aoa_to_sheet(aoa2);
-  ws2['!cols'] = [{wch:12},{wch:8},{wch:10},{wch:10}].concat(d.rows.map(()=>({wch:12})));
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws1, 'ხელფასების ჯამი');
-  XLSX.utils.book_append_sheet(wb, ws2, 'ჩაშლილი ხელფასები');
-  XLSX.writeFile(wb, 'xelfasebi-' + payrollMonth + '.xlsx');
+  // bottom block: net / gross per person
+  const hr = tr2 + 8;
+  ws2.getRow(hr).height = 31.5;
+  ws2.mergeCells(hr, 2, hr, 5);
+  put2(hr, 2, 'სახელი,გვარი', {bold:true}); [3,4,5].forEach(c=>ws2.getCell(hr,c).border = B4);
+  put2(hr, 6, 'ხელზე ასაღები', {bold:true, wrap:true});
+  put2(hr, 7, 'დარიცხვით', {bold:true, wrap:true});
+  let sumNet = 0, sumGross = 0;
+  d.rows.forEach((row,k)=>{
+    const r = hr + 1 + k;
+    ws2.mergeCells(r, 2, r, 5);
+    put2(r, 2, row.name); [3,4,5].forEach(c=>ws2.getCell(r,c).border = B4);
+    const net = r2(colSums[k]);
+    put2(r, 6, {formula:`${prColL(5 + k)}${tr2}`, result: net}, {fmt:'0.00'});
+    put2(r, 7, {formula:`F${r}/${keepTxt}`, result: net / keep}, {fmt:'0.00'});
+    sumNet += net; sumGross += net / keep;
+  });
+  const sr = hr + 1 + n;
+  ws2.mergeCells(sr, 2, sr, 5);
+  put2(sr, 2, 'ჯამი', {bold:true}); [3,4,5].forEach(c=>ws2.getCell(sr,c).border = B4);
+  put2(sr, 6, {formula:`SUM(F${hr+1}:F${sr-1})`, result: sumNet}, {fmt:'0.00'});
+  put2(sr, 7, {formula:`SUM(G${hr+1}:G${sr-1})`, result: sumGross}, {fmt:'0.00'});
+  const signer = (r, label, name)=>{
+    ws2.mergeCells(r, 2, r, 5);
+    const a = ws2.getCell(r, 2); a.value = label; a.font = f12(true); a.alignment = {horizontal:'left', vertical:'middle'};
+    ws2.mergeCells(r, 6, r, 8);
+    const c = ws2.getCell(r, 6); c.value = '_________________ ' + (name || ''); c.font = f12(true); c.alignment = {horizontal:'right', vertical:'middle'};
+  };
+  signer(sr + 4, 'წარმოების უფროსი:', P().signers.boss);
+  signer(sr + 7, 'ზედამხედველი:', P().signers.supervisor);
+
+  /* ===== sheet 1: timesheet form ===== */
+  wb.views = [{activeTab:0}];
+  const w = ws1;
+  const widths = {1:0.14, 2:2, 4:7.43, 5:7.71, 6:8.71, 7:2.86, 40:1, 41:0.86, 39:8};
+  for(let c = 8; c <= 16; c++) widths[c] = 2;
+  for(let c = 17; c <= 19; c++) widths[c] = 3;
+  for(let c = 20; c <= 29; c++) widths[c] = 2.86;
+  for(let c = 30; c <= 38; c++) widths[c] = 3;
+  Object.keys(widths).forEach(c=>{ w.getColumn(Number(c)).width = widths[c]; });
+  for(let r = 7; r <= 15; r++) w.getRow(r).height = 15.75;
+  const f10 = (bold) => ({name:'Sylfaen', size:10, bold:!!bold});
+  const boxRange = (r1,c1,r2,c2)=>{ for(let r=r1;r<=r2;r++) for(let c=c1;c<=c2;c++) w.getCell(r,c).border = B4; };
+  const mcell = (r1,c1,r2,c2, v, o)=>{
+    if(r1!==r2 || c1!==c2) w.mergeCells(r1,c1,r2,c2);
+    const cell = w.getCell(r1,c1);
+    if(v !== undefined && v !== null && v !== '') cell.value = v;
+    cell.font = f10(o && o.bold);
+    cell.alignment = {horizontal:'center', vertical:(o && o.v) || 'middle', wrapText:!!(o && o.wrap), textRotation:(o && o.rot) || 0};
+    if(o && o.fmt) cell.numFmt = o.fmt;
+    if(!(o && o.noBorder)) boxRange(r1,c1,r2,c2);
+    return cell;
+  };
+  mcell(7,2,7,39, title, {bold:true});
+  mcell(8,2,15,2, '№', {rot:90});
+  mcell(8,3,15,4, 'გვარი,სახელი');
+  mcell(8,5,15,5, ' თანამდებობა', {wrap:true});
+  mcell(8,6,15,6, 'დარიცხული ხელფასი', {rot:90});
+  mcell(8,7,15,7, 'დაზღვევა', {rot:90, bold:true});
+  mcell(8,8,9,38, 'რიცხვი                                              თვე', {v:'bottom'});
+  for(let k = 1; k <= 31; k++) mcell(10, 7 + k, 15, 7 + k, k, {v:'bottom'});
+  mcell(8,39,9,39, '');
+  mcell(10,39,15,39, 'თანამდებობრივი სარგო', {rot:90, wrap:true});
+
+  const r0 = 16;
+  w.getRow(r0).height = 24.75;
+  const kk = 1 / keep;
+  const blockQty = d.totals.qty;
+  const rates = [...new Set(d.days.reduce((a,x)=>a.concat(x.rates), []))];
+  const blockTxt = rates.length === 1
+    ? `${prFmt(blockQty)} ცალი სეპტიკის დამზადება\n${prFmt(blockQty)}*${prFmt(rates[0])}=${prFmt(d.totals.amount)} ლარი`
+    : `${prFmt(blockQty)} ცალი სეპტიკის დამზადება\n${prFmt(d.totals.amount)} ლარი`;
+  mcell(r0, 8, r0 + n - 1, 21, blockTxt, {wrap:true});
+  let totF = 0;
+  d.rows.forEach((row,i)=>{
+    const r = r0 + i;
+    if(i > 0) w.getRow(r).height = 15.75;
+    mcell(r,2,r,2, i+1);
+    mcell(r,3,r,4, row.name);
+    mcell(r,5,r,5, row.position === 'boss' ? 'უფროსი' : 'მუშა', {wrap:true});
+    const salaryG = r2(row.salary * kk), bonusG = r2(row.bonus * kk), earnedG = r2(row.earned / 1 * kk);
+    const earnedFromSheet2 = r2(colSums[i]) / keep;
+    const fRes = salaryG + earnedFromSheet2 + bonusG;
+    totF += fRes;
+    mcell(r,6,r,6, {formula:`AM${r}+V${r}` + (bonusG > 0 ? `+${bonusG}` : ''), result: fRes}, {fmt:'0.00'});
+    mcell(r,7,r,7, '');
+    mcell(r,22,r,38, {formula:`'${S2}'!G${hr + 1 + i}`, result: earnedFromSheet2}, {fmt:'0.00', noBorder:true});
+    w.getCell(r,22).border = {top:thin, bottom:thin, left:thin};
+    for(let c = 23; c <= 37; c++) w.getCell(r,c).border = {top:thin, bottom:thin};
+    w.getCell(r,38).border = {top:thin, bottom:thin, right:thin};
+    mcell(r,39,r,39, {formula:String(salaryG), result: salaryG}, {fmt:'0.00'});
+  });
+  const tr1 = r0 + n;
+  mcell(tr1,2,tr1,5, 'ჯამი დარიცხვით');
+  mcell(tr1,6,tr1,6, {formula:`SUM(F${r0}:F${tr1-1})`, result: totF}, {fmt:'0.00'});
+  const sg = (r, label)=>{ w.mergeCells(r,2,r,7); const c = w.getCell(r,2); c.value = label; c.font = f10(false); c.alignment = {horizontal:'center', vertical:'middle'}; };
+  sg(tr1 + 3, 'წარმოების უფროსი:');
+  sg(tr1 + 6, 'ზედამხედველი:');
+
+  const buf = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buf], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'xelfasebi-' + payrollMonth + '.xlsx';
+  document.body.appendChild(a); a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1500);
   toast('✓ Excel ფაილი ჩამოტვირთულია');
 }
 
